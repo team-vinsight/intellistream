@@ -17,6 +17,121 @@ IntelliStream runs a continuous video pipeline that:
 
 ---
 
+## System Architecture
+
+```mermaid
+flowchart TB
+    CLI["CLI / main.py"] --> CFG["config.yaml<br/>Typed AppConfig"]
+    CLI --> SRC["Video source<br/>Webcam or local file"]
+
+    SRC --> CAP["OpenCV capture<br/>Frame validation"]
+    CFG --> MODELS["YOLO model registry"]
+
+    subgraph Models["YOLO model tiers"]
+        N["YOLO Nano<br/>Fastest"]
+        S["YOLO Small<br/>Balanced"]
+        M["YOLO Medium<br/>Highest quality"]
+    end
+
+    MODELS --> N
+    MODELS --> S
+    MODELS --> M
+    CAP -->|"BGR frame"| LOOP["Adaptive frame loop"]
+    N -. "active tier" .-> LOOP
+    S -. "active tier" .-> LOOP
+    M -. "active tier" .-> LOOP
+
+    LOOP --> INF["YOLO inference"]
+    LOOP --> SYS["CPU / RAM / GPU telemetry"]
+    LOOP --> SCENE["Motion and complexity telemetry"]
+
+    INF --> DET["Detection boxes and confidence"]
+    DET --> STATS["Filtered detection statistics"]
+    SYS --> FEAT["14-feature vector"]
+    SCENE --> FEAT
+    STATS --> FEAT
+    FPS["Rolling FPS and latency"] --> FEAT
+
+    FEAT --> MLP["PyTorch MLP selector<br/>14 -> 32 -> 3"]
+    CKPT[("Weights and normaliser checkpoint<br/>adaptive_selector_weights.pt")] --> MLP
+    MLP --> PRED["Tier prediction and probabilities"]
+    PRED --> HYST["Hysteresis guard"]
+    HYST -->|"Adjacent tier switch"| MODELS
+
+    LOOP --> OBS["Online observation"]
+    STATS --> OBS
+    FPS --> OBS
+    OBS --> REPLAY["Experience replay buffer"]
+    REPLAY --> MLP
+
+    DET --> MASK["Black-box masking"]
+    HYST --> HUD["HUD overlay"]
+    MASK --> DISPLAY["OpenCV window"]
+    HUD --> DISPLAY
+
+    LOOP --> MET["MetricsCollector"]
+    MET --> CSV[("reports/metrics.csv")]
+    MET --> PNG["Matplotlib performance reports"]
+    MLP --> CKPT
+```
+
+## Data Flow
+
+```mermaid
+flowchart LR
+    SRC["Webcam or video file"] --> READ["Read frame"]
+    READ --> VALID{"Valid frame?"}
+    VALID -->|"No"| WAIT["Placeholder frame"]
+    WAIT --> READ
+    VALID -->|"Yes"| INF["Run YOLO on active tier"]
+
+    INF --> BOX["Bounding boxes,<br/>classes, confidence"]
+    BOX --> FILTER["Apply configured class filter<br/>and confidence threshold"]
+    FILTER --> MASK["Draw solid black rectangles"]
+
+    INF --> T0["Measure inference latency"]
+    T0 --> FPS["Update 10-frame FPS mean"]
+    BOX --> DS["Count detections,<br/>average confidence,<br/>maximum confidence, reliable tracks"]
+    READ --> MOT["Compute motion from consecutive frames"]
+    READ --> CMP["Compute Laplacian complexity"]
+    SYS["Poll CPU, RAM, GPU"] --> FEAT
+
+    FPS --> FEAT["Build 14-dimensional feature vector"]
+    T0 --> FEAT
+    MOT --> FEAT
+    CMP --> FEAT
+    DS --> FEAT
+    TIER["Active tier index"] --> FEAT
+    FEAT --> NORM["Welford normalisation"]
+    NORM --> PRED["MLP predict"]
+    PRED --> CONF{"Recommended tier differs and<br/>confidence >= 55%?"}
+
+    CONF -->|"No"| KEEP["Keep active tier"]
+    CONF -->|"Yes"| HOLD{"Frame count and<br/>time hold elapsed?"}
+    HOLD -->|"No"| KEEP
+    HOLD -->|"Yes"| SWITCH["Switch to adjacent tier"]
+    SWITCH --> TIER
+
+    DS --> SCORE["Update per-tier FPS/detection EMA"]
+    FEAT --> TRAIN["Generate rule/performance label"]
+    SCORE --> TRAIN
+    TRAIN --> REPLAY["Experience replay buffer"]
+    REPLAY -->|"Every update interval"| SGD["Mini-batch SGD with momentum"]
+    SGD --> PRED
+
+    KEEP --> RENDER["Overlay HUD"]
+    SWITCH --> RENDER
+    MASK --> RENDER
+    RENDER --> DISPLAY["Display masked frame"]
+    DISPLAY --> USER{"q or s key?"}
+    USER -->|"q"| SAVE["Save checkpoint and metrics"]
+    USER -->|"s"| CKPT["Save selector weights"]
+    CKPT --> RENDER
+    SAVE --> REPORT["Generate CSV and PNG reports"]
+```
+
+---
+
 ## Repository Structure
 
     intellistream/
